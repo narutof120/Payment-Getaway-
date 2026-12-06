@@ -1,0 +1,4 @@
+// Add this to your server.js after other routes:
+
+// All UPI - NPCI Integration
+app.use('/api/npci-upi', require('./routes/npciUpi'));
