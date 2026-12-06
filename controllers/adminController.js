@@ -510,4 +510,333 @@ const getAllReferrals = async (req, res) => {
 
 const adjustWalletValidation = [
   body('userId').notEmpty().withMessage('User ID required'),
-  body('amount').isFloat({ min: -100000, max: 100000 }).withMessage('Invalid
+  body('amount').isFloat({ min: -100000, max: 100000 }).withMessage('Invalid amount'),
+  body('reason').optional().isLength({ max: 200 }).trim().escape(),
+  body('walletType').optional().isIn(['cash', 'bonus', 'credit']).withMessage('Invalid wallet type'),
+];
+
+/**
+ * GET /api/admin/support
+ * Inbox — every user's support thread, most recently active first.
+ */
+const getSupportThreads = async (req, res) => {
+  try {
+    const threads = await supportService.getAllThreads();
+    return response.success(res, 'Support threads fetched', { threads });
+  } catch (err) {
+    logger.error('Get support threads error:', err.message);
+    return response.serverError(res, err.message);
+  }
+};
+
+/**
+ * GET /api/admin/support/:uid
+ * One user's full conversation. Marks it read for admin.
+ */
+const getSupportThreadMessages = async (req, res) => {
+  try {
+    const { uid } = req.params;
+    const [messages, user] = await Promise.all([
+      supportService.getMessages(uid),
+      firebaseService.getUser(uid),
+    ]);
+    await supportService.markReadByAdmin(uid);
+    return response.success(res, 'Messages fetched', {
+      messages,
+      user: user ? { uid: user.uid, displayName: user.displayName, email: user.email, isBanned: !!user.isBanned, banReason: user.banReason || '' } : null,
+    });
+  } catch (err) {
+    logger.error('Get support thread error:', err.message);
+    return response.serverError(res, err.message);
+  }
+};
+
+/**
+ * POST /api/admin/support/:uid/reply
+ */
+const replySupportThread = async (req, res) => {
+  try {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) return response.error(res, 'Validation failed', 400, errors.array());
+
+    const { uid } = req.params;
+    const user = await firebaseService.getUser(uid);
+    if (!user) return response.notFound(res, 'User not found');
+
+    await supportService.sendAdminReply(uid, req.body.message);
+    const messages = await supportService.getMessages(uid);
+    return response.success(res, 'Reply sent', { messages });
+  } catch (err) {
+    logger.error('Reply support thread error:', err.message);
+    return response.serverError(res, err.message);
+  }
+};
+
+const replySupportValidation = [
+  body('message').trim().notEmpty().withMessage('Message cannot be empty').isLength({ max: 1000 }).withMessage('Message too long'),
+];
+
+/**
+ * PUT /api/admin/support/:uid/message/:messageId
+ */
+const editSupportMessage = async (req, res) => {
+  try {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) return response.error(res, 'Validation failed', 400, errors.array());
+    const { uid, messageId } = req.params;
+    await supportService.editAdminMessage(uid, messageId, req.body.message);
+    const messages = await supportService.getMessages(uid);
+    return response.success(res, 'Message updated', { messages });
+  } catch (err) {
+    return response.error(res, err.message || 'Failed to edit message');
+  }
+};
+
+/**
+ * DELETE /api/admin/support/:uid/message/:messageId
+ */
+const deleteSupportMessage = async (req, res) => {
+  try {
+    const { uid, messageId } = req.params;
+    await supportService.deleteAdminMessage(uid, messageId);
+    const messages = await supportService.getMessages(uid);
+    return response.success(res, 'Message deleted', { messages });
+  } catch (err) {
+    return response.error(res, err.message || 'Failed to delete message');
+  }
+};
+
+const editSupportMessageValidation = [
+  body('message').trim().notEmpty().withMessage('Message cannot be empty').isLength({ max: 1000 }).withMessage('Message too long'),
+];
+
+/**
+ * GET /api/admin/users/:uid/activity
+ * Full activity timeline for the Controller → Activity Log view.
+ */
+const getUserActivity = async (req, res) => {
+  try {
+    const { uid } = req.params;
+    const user = await firebaseService.getUser(uid);
+    if (!user) return response.notFound(res, 'User not found');
+    const logs = await firebaseService.getUserActivityLog(uid);
+    return response.success(res, 'Activity fetched', {
+      logs,
+      user: { uid: user.uid, displayName: user.displayName, email: user.email },
+    });
+  } catch (err) {
+    logger.error('Get user activity error:', err.message);
+    return response.serverError(res, err.message);
+  }
+};
+
+/**
+ * POST /api/admin/users/:uid/notify
+ * Send a one-off "Notice" to a single user — Controller → Notification.
+ * Always type 'admin_notice' — this is what tells the user panel to show
+ * it as a one-time popup (not just a bell-icon list item), see index.html.
+ */
+const sendUserNotification = async (req, res) => {
+  try {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) return response.error(res, 'Validation failed', 400, errors.array());
+
+    const { uid } = req.params;
+    const user = await firebaseService.getUser(uid);
+    if (!user) return response.notFound(res, 'User not found');
+
+    const { title, message } = req.body;
+    await notificationService.createNotification(uid, {
+      title: title.trim(),
+      message: message.trim(),
+      type: 'admin_notice',
+    });
+
+    await firebaseService.logActivity(req.user.uid, 'ADMIN_NOTIFICATION_SENT', { targetUid: uid, title: title.trim() });
+    await firebaseService.logActivity(uid, 'ADMIN_NOTIFICATION_SENT', { byAdmin: req.user.uid, title: title.trim() });
+
+    return response.success(res, 'Notice sent');
+  } catch (err) {
+    logger.error('Send user notification error:', err.message);
+    return response.serverError(res, err.message);
+  }
+};
+
+const sendUserNotificationValidation = [
+  body('title').trim().notEmpty().withMessage('Title is required').isLength({ max: 100 }),
+  body('message').trim().notEmpty().withMessage('Message is required').isLength({ max: 500 }),
+];
+
+/**
+ * POST /api/admin/users/:uid/impersonate
+ * "Login as User" — issues a short-lived (1h) token for the target user's
+ * own account, so admin can view their dashboard/activity exactly as they
+ * see it. Money-moving actions (withdrawal requests, payout-detail edits)
+ * stay blocked on this token via blockIfImpersonating — investigation only.
+ * Heavily logged both ends, precisely so a later fraud dispute has a clear,
+ * timestamped record of who looked at what and when.
+ */
+const impersonateUser = async (req, res) => {
+  try {
+    const { uid } = req.params;
+    const user = await firebaseService.getUser(uid);
+    if (!user) return response.notFound(res, 'User not found');
+
+    const token = jwt.sign(
+      { uid, email: user.email, role: user.role || 'user', impersonatedBy: req.user.uid },
+      process.env.JWT_SECRET,
+      { expiresIn: '1h' }
+    );
+
+    await firebaseService.logActivity(req.user.uid, 'ADMIN_IMPERSONATION_STARTED', { targetUid: uid, targetEmail: user.email || '' });
+    await firebaseService.logActivity(uid, 'ADMIN_IMPERSONATION_STARTED', { byAdmin: req.user.uid });
+    logger.info(`Admin ${req.user.uid} started impersonating user ${uid}`);
+
+    return response.success(res, 'Impersonation token issued', {
+      token,
+      user: {
+        uid: user.uid,
+        email: user.email,
+        displayName: user.displayName,
+        photoURL: user.photoURL,
+        role: user.role,
+        walletBalance: user.wallet?.balance || 0,
+        isBanned: !!user.isBanned,
+        banReason: user.banReason || '',
+        isNewUser: false,
+      },
+    });
+  } catch (err) {
+    logger.error('Impersonate user error:', err.message);
+    return response.serverError(res, err.message);
+  }
+};
+
+/**
+ * POST /api/admin/users/:uid/reset-login-activity
+ * Force-invalidates every outstanding login session for this account by
+ * bumping tokenVersion — any JWT issued before this call stops verifying
+ * on the very next request (see middleware/auth.js), so the account comes
+ * back completely fresh: every device that was logged in gets kicked out
+ * and has to sign in again. This is now the tool for "something's wrong
+ * with this account's sessions, start clean" — replacing the old
+ * single-device lock, which this same reset used to just clear.
+ * Does not touch the account itself (wallet, plan, bans, etc.) — only
+ * session state.
+ */
+const adminResetLoginActivity = async (req, res) => {
+  try {
+    const { ref } = require('../firebase/admin');
+    const { DB_PATHS } = require('../config/constants');
+    const { uid } = req.params;
+    const user = await firebaseService.getUser(uid);
+    if (!user) return response.notFound(res, 'User not found');
+
+    const nextVersion = (user.tokenVersion || 0) + 1;
+    await ref(`${DB_PATHS.USERS}/${uid}`).update({
+      tokenVersion: nextVersion,
+      activeDevice: null, // clear any stale slot left over from the old single-device system
+    });
+
+    await firebaseService.logActivity(req.user.uid, 'ADMIN_RESET_LOGIN_ACTIVITY', { targetUid: uid, targetEmail: user.email || '' });
+    logger.info(`Admin ${req.user.uid} reset login activity for user ${uid}`);
+
+    return response.success(res, 'Login activity reset — this account is signed out everywhere and can log in fresh on any device.');
+  } catch (err) {
+    logger.error('Reset login activity error:', err.message);
+    return response.serverError(res, err.message);
+  }
+};
+
+/**
+ * "Earn & Rewards" admin review — one list endpoint shared by both
+ * submission types (video, bug), filterable by type and/or status so
+ * the panel can show "Pending videos" / "Pending bugs" tabs from the
+ * same list call.
+ */
+const getRewardSubmissions = async (req, res) => {
+  try {
+    const rewardService = require('../services/rewardService');
+    const { type, status } = req.query;
+    const submissions = await rewardService.adminListSubmissions({ type, status });
+
+    // Submitter's name/email is genuinely useful context for a reviewer
+    // and isn't stored on the submission itself — attach it here rather
+    // than making rewardService reach into user records (keeps that
+    // service free of any admin-only concerns).
+    const uids = [...new Set(submissions.map((s) => s.userId))];
+    const users = await Promise.all(uids.map((uid) => firebaseService.getUser(uid).catch(() => null)));
+    const userMap = {};
+    uids.forEach((uid, i) => { userMap[uid] = users[i]; });
+
+    const enriched = submissions.map((s) => ({
+      ...s,
+      submitterName: userMap[s.userId]?.name || userMap[s.userId]?.email || s.userId,
+      submitterEmail: userMap[s.userId]?.email || '',
+    }));
+
+    return response.success(res, 'Submissions fetched', { submissions: enriched });
+  } catch (err) {
+    logger.error('getRewardSubmissions error:', err.message);
+    return response.serverError(res, err.message);
+  }
+};
+
+/**
+ * Approve/reject a video or bug submission, with a required comment and
+ * an optional reward grant (only applied on approval — see
+ * rewardService.applyReward for what each reward type does).
+ */
+const resolveRewardSubmission = async (req, res) => {
+  try {
+    const rewardService = require('../services/rewardService');
+    const { id } = req.params;
+    const { status, comment, reward } = req.body;
+
+    const result = await rewardService.resolveSubmission(id, { status, comment, reward }, req.user.uid);
+
+    await firebaseService.logActivity(req.user.uid, 'REWARD_SUBMISSION_RESOLVED', {
+      submissionId: id, type: result.type, status, rewardType: reward?.type || 'none',
+    });
+
+    return response.success(res, `Submission ${status}`, { submission: result });
+  } catch (err) {
+    logger.error('resolveRewardSubmission error:', err.message);
+    return response.error(res, err.message || 'Failed to resolve submission', 400);
+  }
+};
+
+module.exports = {
+  getDashboard,
+  getUsers,
+  getUserDetail,
+  toggleBan,
+  clearUserDevice,
+  adminResetLoginActivity,
+  deleteUser,
+  deleteUnverifiedUsers,
+  adjustWallet,
+  adjustWalletValidation,
+  getAllPayments,
+  getAllWithdrawals,
+  approveWithdrawal,
+  rejectWithdrawal,
+  getSettings,
+  updateSettings,
+  getVerificationLogs,
+  sendBroadcast,
+  getAllReferrals,
+  getSupportThreads,
+  getSupportThreadMessages,
+  replySupportThread,
+  replySupportValidation,
+  editSupportMessage,
+  deleteSupportMessage,
+  editSupportMessageValidation,
+  getUserActivity,
+  sendUserNotification,
+  sendUserNotificationValidation,
+  impersonateUser,
+  getRewardSubmissions,
+  resolveRewardSubmission,
+};
